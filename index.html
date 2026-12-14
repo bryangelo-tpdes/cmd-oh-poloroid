@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>I was here · CMD pixel mirror</title>
+<title>CMD Open House Pixel Poloroid</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Jost:wght@600;700&family=Space+Mono:wght@400&display=swap" rel="stylesheet">
@@ -20,10 +20,10 @@ button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid #fff;
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 
 header{width:100%;max-width:560px;display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:12px}
-h1{font-size:22px;font-weight:700;margin:0}
+h1{font-size:clamp(18px,5.2vw,24px);font-weight:700;margin:0}
 header span{font-family:"Space Mono",monospace;font-size:13px;color:var(--mute)}
 
-#stage{position:relative;width:min(100%,560px,calc(100svh - 290px));aspect-ratio:1;background:var(--paper);border-radius:4px;overflow:hidden}
+#stage{position:relative;width:min(100%,560px,calc(100svh - 330px));aspect-ratio:1;background:var(--paper);border-radius:4px;overflow:hidden}
 #view{width:100%;height:100%;display:block}
 #start{position:absolute;inset:0;display:grid;place-content:center;gap:14px;text-align:center;padding:24px;background:var(--paper);color:#151515}
 #start p{margin:0;max-width:30ch;justify-self:center}
@@ -54,8 +54,7 @@ header span{font-family:"Space Mono",monospace;font-size:13px;color:var(--mute)}
 <body>
 
 <header>
-  <h1>I was here</h1>
-  <span>C · M · D</span>
+  <h1>CMD Open House Pixel Poloroid</h1>
 </header>
 
 <div id="stage">
@@ -74,6 +73,7 @@ header span{font-family:"Space Mono",monospace;font-size:13px;color:var(--mute)}
 </div>
 
 <label class="sl">Squares <input id="dens" type="range" min="24" max="64" step="2" value="44" aria-label="Number of squares across"></label>
+<label class="sl">Contrast <input id="con" type="range" min="0" max="100" value="60" aria-label="Contrast filter strength"></label>
 <label class="sl">Sensitivity <input id="sens" type="range" min="0" max="100" value="50" aria-label="How much of the image fills with squares"></label>
 
 <div id="sheet" role="dialog" aria-modal="true" aria-label="Your Polaroid">
@@ -105,13 +105,16 @@ const CAPTION = ['I was here at School of Design Open House.', 'Diploma in Commu
 
 let N = 44, sens = .5, useTimer = false, live = false, busy = false, frame = 0, lastT = 0;
 let lo = 40, hi = 210;
+let contrast = .6, SRT, NRM, TMP, LOC, DRK;
 let L, act, dying, th, px, py, sc, sz, ox, oy, tone, let_, hx, hy;
 let spriteCache = new Map();
 
 function setN(n) {
   N = n; const C = N * N;
-  samp.width = samp.height = N;
+  samp.width = samp.height = N * 2;
   L = new Float32Array(C).fill(255);
+  SRT = new Float32Array(C); NRM = new Float32Array(C); TMP = new Float32Array(C);
+  LOC = new Float32Array(C); DRK = new Float32Array(C);
   act = new Uint8Array(C); dying = new Uint8Array(C);
   th = Float32Array.from({ length: C }, () => Math.random() - .5);
   px = new Float32Array(C); py = new Float32Array(C); sc = new Float32Array(C);
@@ -152,20 +155,52 @@ function setTrail(i, x, y) { for (let k = 0; k < T; k++) { hx[i * T + k] = x; hy
 function step() {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw) return;
-  const s = Math.min(vw, vh), C = N * N;
-  sctx.save(); sctx.translate(N, 0); sctx.scale(-1, 1);
-  sctx.drawImage(video, (vw - s) / 2, (vh - s) / 2, s, s, 0, 0, N, N);
+  const s = Math.min(vw, vh), C = N * N, M2 = N * 2;
+  // Sample at 2× and average 2×2 blocks for steadier detail
+  sctx.save(); sctx.translate(M2, 0); sctx.scale(-1, 1);
+  sctx.drawImage(video, (vw - s) / 2, (vh - s) / 2, s, s, 0, 0, M2, M2);
   sctx.restore();
-  const d = sctx.getImageData(0, 0, N, N).data;
-  let mn = 255, mx = 0;
+  const d = sctx.getImageData(0, 0, M2, M2).data;
+  const lum = k => d[k] * .299 + d[k + 1] * .587 + d[k + 2] * .114;
   for (let i = 0; i < C; i++) {
-    const v = d[i * 4] * .299 + d[i * 4 + 1] * .587 + d[i * 4 + 2] * .114;
+    const k = ((i / N | 0) * 2 * M2 + (i % N) * 2) * 4;
+    const v = (lum(k) + lum(k + 4) + lum(k + M2 * 4) + lum(k + M2 * 4 + 4)) / 4;
     L[i] = L[i] * .45 + v * .55;
-    if (L[i] < mn) mn = L[i]; if (L[i] > mx) mx = L[i];
   }
-  lo += (mn - lo) * .08; hi += (mx - hi) * .08;
-  const span = Math.max(hi - lo, 50), base = .66 - sens * .4;
-  const dark = i => 1 - (L[i] - lo) / span;
+
+  // --- High-contrast filter ---
+  // a) levels from the 3rd–97th percentile, so a bright window can't flatten the face
+  SRT.set(L); SRT.sort();
+  lo += (SRT[C * .03 | 0] - lo) * .12; hi += (SRT[C * .97 | 0] - hi) * .12;
+  const span = Math.max(hi - lo, 30);
+  for (let i = 0; i < C; i++) NRM[i] = Math.min(1, Math.max(0, (L[i] - lo) / span));
+  // b) local contrast: compare each cell with its neighbourhood (brings out eyes, brows, mouth)
+  const r = Math.max(2, Math.round(N / 14));
+  for (let y = 0; y < N; y++) {                         // horizontal box blur
+    let acc = 0, n = 0;
+    for (let x = -r; x < N; x++) {
+      if (x + r < N) { acc += NRM[y * N + x + r]; n++; }
+      if (x - r - 1 >= 0) { acc -= NRM[y * N + x - r - 1]; n--; }
+      if (x >= 0) TMP[y * N + x] = acc / n;
+    }
+  }
+  for (let x = 0; x < N; x++) {                         // vertical box blur
+    let acc = 0, n = 0;
+    for (let y = -r; y < N; y++) {
+      if (y + r < N) { acc += TMP[(y + r) * N + x]; n++; }
+      if (y - r - 1 >= 0) { acc -= TMP[(y - r - 1) * N + x]; n--; }
+      if (y >= 0) LOC[y * N + x] = acc / n;
+    }
+  }
+  const k = contrast * 2.4, sMix = contrast;
+  const curve = e => { const s2 = e < .5 ? 2 * e * e : 1 - 2 * (1 - e) * (1 - e); return e + (s2 - e) * sMix; };
+  for (let i = 0; i < C; i++) {
+    const e = Math.min(1, Math.max(0, NRM[i] + k * (NRM[i] - LOC[i])));
+    // c) S-curve pushes mid-greys towards black or white; keep solid dark areas (hair, clothes) filled
+    DRK[i] = Math.max(1 - curve(e), 1 - curve(NRM[i]));
+  }
+  const base = .66 - sens * .4;
+  const dark = i => DRK[i];
 
   // 1. squares leaving dark areas start to die
   for (let i = 0; i < C; i++)
@@ -308,6 +343,7 @@ $('#shutter').onclick = capture;
 $('#timer').onclick = e => { useTimer = !useTimer; e.currentTarget.setAttribute('aria-pressed', useTimer); };
 $('#dens').oninput = e => setN(+e.target.value);
 $('#sens').oninput = e => { sens = e.target.value / 100; };
+$('#con').oninput = e => { contrast = e.target.value / 100; };
 $('#again').onclick = () => {
   const old = $('#save').href; if (old) URL.revokeObjectURL(old);
   $('#sheet').classList.remove('open'); live = true;
